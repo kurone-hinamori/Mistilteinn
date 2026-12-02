@@ -1,6 +1,6 @@
 [package]
 name = "mistilteinn"
-version = "1.0.0-alpha.1"
+version = "0.0.1"
 edition = "2024"
 authors = ["kurone-hinamori"]
 license = "MIT"
