@@ -24,7 +24,7 @@ v0.3.0 までの独自レンダリングエンジンは別リポジトリ `Brows
 - `recovery.rs` — 隠したウィンドウの記録
 - `settings.rs` — 自分の設定 (アカウントの表示順)。`%LOCALAPPDATA%\Mistilteinn`
 - `settings_window.rs` — 設定画面
-- `update.rs` — GitHub Releases で最新版を確認 (転送は追わない。旧名が BrowserEngineTest へ転送されるため)
+- `update.rs` — GitHub Releases の確認と自動更新。インストール版だけが裏で取得し、次の起動時か「今すぐ更新」で入れ替える (API の転送は追わない)
 
 ## コマンド
 
@@ -33,6 +33,13 @@ cargo run
 cargo test
 cargo clippy --all-targets
 cargo run --example probe    # Chrome のウィンドウの識別情報を表示
+```
+
+配布物は NSIS のインストーラー (`installer/setup.nsi`) だけ。リリースには `target/installer/Mistilteinn-setup.exe` を
+この名前のまま、タグ `v<Cargo.toml の版>` で付ける (自動更新がこの名前を探す):
+
+```powershell
+.\installer\build.ps1
 ```
 
 動作確認では普段の Chrome に触れないよう、別のデータフォルダを使う:
