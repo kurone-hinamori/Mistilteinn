@@ -1,9 +1,24 @@
-# Builds the program and its installer: target\installer\Mistilteinn-setup.exe
+# Builds the program and its installer, and signs that for the automatic
+# updates: target\installer\Mistilteinn-setup.exe and .sig, both to be released.
+# The key is made once by new-key.ps1.
 # Needs NSIS 3: on the PATH, in its usual place, or the copy Tauri keeps.
-param([string[]]$Define = @())
+#Requires -Version 7
+param(
+    [string[]]$Define = @(),
+    [string]$Key = $(if ($env:MISTILTEINN_KEY) { $env:MISTILTEINN_KEY } else { "$env:USERPROFILE\.mistilteinn\update-key.pem" })
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\target" }
+
+# An installer signed with another key would be refused by every copy.
+$ecdsa = [Security.Cryptography.ECDsa]::Create()
+$ecdsa.ImportFromPem([IO.File]::ReadAllText($Key))
+$public = $ecdsa.ExportParameters($false).Q
+$expected = [IO.File]::ReadAllText("$PSScriptRoot\update-key.pub").Trim()
+if ([Convert]::ToHexString($public.X + $public.Y).ToLower() -ne $expected) {
+    throw "$Key does not belong to update-key.pub."
+}
 
 $makensis = @(
     (Get-Command makensis -ErrorAction Ignore).Source
@@ -34,4 +49,9 @@ New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
 $defines = @("VERSION=$version", "EXE=$target\release\mistilteinn.exe", "OUT=$out") + $Define
 & $makensis /V2 /WX /INPUTCHARSET UTF8 @($defines | ForEach-Object { "/D$_" }) "$PSScriptRoot\setup.nsi"
 if ($LASTEXITCODE) { throw 'makensis failed.' }
-Get-Item $out | Select-Object FullName, Length
+
+$hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+$statement = [Text.Encoding]::UTF8.GetBytes("Mistilteinn $version $hash")
+$signature = $ecdsa.SignData($statement, [Security.Cryptography.HashAlgorithmName]::SHA256)
+[IO.File]::WriteAllText("$out.sig", [Convert]::ToHexString($signature).ToLower())
+Get-Item $out, "$out.sig" | Select-Object FullName, Length

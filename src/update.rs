@@ -3,6 +3,10 @@
 //! An installed copy fetches the next version's installer in the background
 //! and runs it the next time it is started, or when told to. A copy that was
 //! not installed only says that there is something newer.
+//!
+//! Installers are signed with a key that is not on GitHub, so that getting
+//! into the account there is not enough to get a program onto people's
+//! computers. The signature is for the version as well as the contents.
 
 use semver::Version;
 use serde_json::Value;
@@ -11,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+use windows::Win32::Security::Cryptography::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -24,6 +28,9 @@ pub const ENV_RESUME: &str = "MISTILTEINN_RESUME";
 const API: &str = "https://api.github.com/repos/kurone-hinamori/Mistilteinn/releases?per_page=20";
 const FILES: &str = "https://github.com/kurone-hinamori/Mistilteinn/releases/download/";
 const INSTALLER: &str = "Mistilteinn-setup.exe";
+const SIGNATURE: &str = "Mistilteinn-setup.exe.sig";
+/// The X and Y of a P-256 key, made by installer/new-key.ps1.
+const PUBLIC_KEY: &str = include_str!("../installer/update-key.pub");
 /// The installer being run, so that one that fails is not run for ever.
 const IN_USE: &str = "installing.exe";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -43,8 +50,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq)]
 struct Release {
     version: Version,
-    url: String,
-    sha256: String,
+    installer: String,
+    signature: String,
 }
 
 /// Blocks for as long as the network takes.
@@ -63,12 +70,20 @@ pub fn check() -> Outcome {
         Ok((301 | 302 | 307 | 308 | 404, _)) => return Outcome::Unreleased,
         _ => return Outcome::Failed,
     };
+    // One fetched earlier may have been withdrawn since.
+    let waiting = pending().filter(|(version, path)| {
+        let wanted = *version == newest.version;
+        if !wanted {
+            let _ = std::fs::remove_file(path);
+        }
+        wanted
+    });
     let name = newest.version.to_string();
     if newest.version <= current() {
         Outcome::Latest
     } else if !is_installed() {
         Outcome::Newer(name)
-    } else if pending().is_some_and(|(v, _)| v == newest.version) || download(&newest).is_some() {
+    } else if waiting.is_some() || download(&newest).is_some() {
         Outcome::Ready(name)
     } else {
         Outcome::Failed
@@ -101,8 +116,8 @@ pub fn install(user_data: Option<&Path>, resume: bool) -> bool {
     let Some((_, installer)) = pending().filter(|_| is_installed()) else {
         return false;
     };
-    // Windows stops to complain about a program file that is damaged.
-    if !is_intact(&installer) {
+    // Not only when fetched: it has been lying on the disk since.
+    if !is_genuine(&installer) {
         let _ = std::fs::remove_file(installer);
         return false;
     }
@@ -158,44 +173,98 @@ fn newest_installer(folder: &Path, current: &Version) -> Option<(Version, PathBu
     newest
 }
 
-/// Fetched installers are named for their version and checksum.
-fn file_name(version: &Version, sha256: &str) -> String {
-    format!("{version}_{sha256}.exe")
+/// Fetched installers are named for their version and signature.
+fn file_name(version: &Version, signature: &str) -> String {
+    format!("{version}_{signature}.exe")
 }
 
 fn split_name(path: &Path) -> Option<(Version, &str)> {
     let name = path.file_name()?.to_str()?.strip_suffix(".exe")?;
-    let (version, sha256) = name.split_once('_')?;
-    Some((Version::parse(version).ok()?, sha256))
+    let (version, signature) = name.split_once('_')?;
+    Some((Version::parse(version).ok()?, signature))
 }
 
-fn is_intact(installer: &Path) -> bool {
-    let actual = std::fs::read(installer).ok().and_then(|d| sha256(&d));
-    actual.is_some_and(|a| split_name(installer).is_some_and(|(_, named)| a == named))
+fn is_genuine(installer: &Path) -> bool {
+    let check = || {
+        let (version, signature) = split_name(installer)?;
+        let contents = std::fs::read(installer).ok()?;
+        verify(PUBLIC_KEY, &version, &contents, signature)
+    };
+    check().is_some()
 }
 
 fn download(release: &Release) -> Option<()> {
-    let (status, body) = fetch(&release.url, true, 64 << 20).ok()?;
-    if status != 200 || sha256(&body)? != release.sha256 {
-        return None;
-    }
-    let path = folder()?.join(file_name(&release.version, &release.sha256));
+    let get = |url: &str, limit| match fetch(url, true, limit) {
+        Ok((200, body)) => Some(body),
+        _ => None,
+    };
+    let signature = String::from_utf8(get(&release.signature, 1024)?).ok()?;
+    let signature = signature.trim();
+    let contents = get(&release.installer, 64 << 20)?;
+    verify(PUBLIC_KEY, &release.version, &contents, signature)?;
+    let path = folder()?.join(file_name(&release.version, signature));
     // Under its own name only once it is all there.
     let part = path.with_extension("part");
     std::fs::create_dir_all(path.parent()?).ok()?;
-    std::fs::write(&part, body).ok()?;
+    std::fs::write(&part, contents).ok()?;
     std::fs::rename(part, path).ok()
 }
 
-fn sha256(data: &[u8]) -> Option<String> {
-    let mut hash = [0u8; 32];
-    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) }
+/// `Some` if the installer was signed, as this version, with the key.
+/// installer/build.ps1 does the signing.
+fn verify(key: &str, version: &Version, contents: &[u8], signature: &str) -> Option<()> {
+    let key = from_hex(key.trim()).filter(|k| k.len() == 64)?;
+    let signature = from_hex(signature).filter(|s| s.len() == 64)?;
+    let statement = format!("Mistilteinn {version} {}", to_hex(&sha256(contents)?));
+    let hash = sha256(statement.as_bytes())?;
+
+    let mut blob = BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes().to_vec();
+    blob.extend(32u32.to_le_bytes());
+    blob.extend(key);
+    unsafe {
+        let mut handle = BCRYPT_KEY_HANDLE::default();
+        BCryptImportKeyPair(
+            BCRYPT_ECDSA_P256_ALG_HANDLE,
+            None,
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut handle,
+            &blob,
+            0,
+        )
         .ok()
         .ok()?;
-    Some(hash.iter().map(|b| format!("{b:02x}")).collect())
+        let verdict = BCryptVerifySignature(handle, None, &hash, &signature, BCRYPT_FLAGS(0));
+        let _ = BCryptDestroyKey(handle);
+        verdict.ok().ok()
+    }
 }
 
-/// The newest release that comes with an installer.
+fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+    let mut hash = [0u8; 32];
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
+    status.ok().ok().map(|_| hash)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Lower case only, so that a signature has one spelling. It becomes part of a
+/// file name, and nothing but these digits can get into that.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|[a, b]| Some(digit(*a)? << 4 | digit(*b)?));
+    bytes.collect::<Option<_>>().filter(|_| rest.is_empty())
+}
+
+/// The newest release that comes with a signed installer.
 fn newest(body: &[u8], current: &Version) -> serde_json::Result<Option<Release>> {
     let releases: Vec<Value> = serde_json::from_slice(body)?;
     Ok(releases
@@ -209,17 +278,16 @@ fn newest(body: &[u8], current: &Version) -> serde_json::Result<Option<Release>>
 
 fn read_release(release: &Value) -> Option<Release> {
     let tag = release["tag_name"].as_str()?;
-    let asset = release["assets"]
-        .as_array()?
-        .iter()
-        .find(|a| a["name"] == INSTALLER)?;
+    let assets = release["assets"].as_array()?;
+    let address = |name: &str| {
+        let asset = assets.iter().find(|a| a["name"] == name)?;
+        let url = asset["browser_download_url"].as_str()?;
+        url.starts_with(FILES).then(|| url.to_string())
+    };
     Some(Release {
         version: Version::parse(tag.trim_start_matches('v')).ok()?,
-        url: asset["browser_download_url"]
-            .as_str()
-            .filter(|u| u.starts_with(FILES))?
-            .into(),
-        sha256: asset["digest"].as_str()?.strip_prefix("sha256:")?.into(),
+        installer: address(INSTALLER)?,
+        signature: address(SIGNATURE)?,
     })
 }
 
@@ -312,11 +380,9 @@ mod tests {
     }
 
     fn release(tag: &str) -> Value {
-        json!({"tag_name": tag, "assets": [{
-            "name": INSTALLER,
-            "browser_download_url": format!("{FILES}{tag}/{INSTALLER}"),
-            "digest": "sha256:ab",
-        }]})
+        let asset =
+            |name| json!({"name": name, "browser_download_url": format!("{FILES}{tag}/{name}")});
+        json!({"tag_name": tag, "assets": [asset(INSTALLER), asset(SIGNATURE)]})
     }
 
     fn found(releases: &[Value], current: &str) -> Option<String> {
@@ -336,13 +402,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_is_no_use_without_an_installer_of_ours() {
+    fn a_release_is_no_use_without_a_signed_installer_of_ours() {
         let bare = json!({"tag_name": "v9.0.0", "assets": []});
         let mut elsewhere = release("v9.0.1");
         elsewhere["assets"][0]["browser_download_url"] = "https://example.com/x.exe".into();
-        let mut unsummed = release("v9.0.2");
-        unsummed["assets"][0]["digest"] = Value::Null;
-        assert_eq!(found(&[bare, elsewhere, unsummed], "1.0.0"), None);
+        let mut unsigned = release("v9.0.2");
+        unsigned["assets"].as_array_mut().unwrap().pop();
+        assert_eq!(found(&[bare, elsewhere, unsigned], "1.0.0"), None);
         assert!(newest(b"<html>", &v("1.0.0")).is_err());
     }
 
@@ -361,22 +427,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // A key made for this test, and its signature for "abc" as 1.2.3.
+    const TEST_KEY: &str = "c7d57b4760aabe4e09b64f268ead3f13936d0fe4261fb1613166fc40267e8e72688e1b6363c535f298814c0e69b3459347c880cff0c39e1ff503d9f7853d169c";
+    const TEST_SIGNATURE: &str = "3ad524922cd7e316db00b4d8fee6a542ecbdd670dcbc938b8e081972d8a805fafb52b1180aa836e2bcdc3c9ae3919fde80090f341b646d9b1af60245a7b0fb96";
+
     #[test]
-    fn a_damaged_installer_is_noticed() {
-        let good = file_name(&v("1.0.0-a"), &sha256(b"abc").unwrap());
-        let path = std::env::temp_dir().join(good);
-        std::fs::write(&path, "abc").unwrap();
-        assert!(is_intact(&path));
-        std::fs::write(&path, "ab").unwrap();
-        assert!(!is_intact(&path));
-        std::fs::remove_file(path).unwrap();
+    fn only_what_was_signed_passes() {
+        let check = |key, version, contents, signature| {
+            verify(key, &v(version), contents, signature).is_some()
+        };
+        assert!(check(TEST_KEY, "1.2.3", b"abc", TEST_SIGNATURE));
+        assert!(!check(TEST_KEY, "1.2.3", b"abd", TEST_SIGNATURE));
+        // An old installer passed off as a new version.
+        assert!(!check(TEST_KEY, "1.2.4", b"abc", TEST_SIGNATURE));
+        assert!(!check(PUBLIC_KEY, "1.2.3", b"abc", TEST_SIGNATURE));
+        for bad in ["", "00", &"0".repeat(128), &TEST_SIGNATURE.to_uppercase()] {
+            assert!(!check(TEST_KEY, "1.2.3", b"abc", bad));
+        }
     }
 
     #[test]
-    fn the_checksum_is_the_usual_one() {
-        assert_eq!(
-            sha256(b"abc").unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+    fn the_key_that_is_built_in_is_one() {
+        assert_eq!(from_hex(PUBLIC_KEY.trim()).unwrap().len(), 64);
     }
 }
