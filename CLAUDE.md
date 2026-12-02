@@ -35,8 +35,11 @@ cargo clippy --all-targets
 cargo run --example probe    # Chrome のウィンドウの識別情報を表示
 ```
 
-配布物は NSIS のインストーラー (`installer/setup.nsi`) だけ。リリースには `target/installer/Mistilteinn-setup.exe` を
-この名前のまま、タグ `v<Cargo.toml の版>` で付ける (自動更新がこの名前を探す):
+配布物は NSIS のインストーラー (`installer/setup.nsi`) だけ。リリースには `target/installer/` の
+`Mistilteinn-setup.exe` と `Mistilteinn-setup.exe.sig` を両方ともこの名前のまま、タグ `v<Cargo.toml の版>` で付ける
+(自動更新がこの名前を探し、署名が合わないものは拒否する)。
+署名の秘密鍵は `%USERPROFILE%\.mistilteinn\update-key.pem`。リポジトリにも GitHub にも置かない。
+`installer/update-key.pub` を変えると、インストール済みのものに更新が届かなくなる:
 
 ```powershell
 .\installer\build.ps1
