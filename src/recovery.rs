@@ -1,19 +1,14 @@
 //! A note of which Chrome windows are hidden, kept on disk so that a bar that
 //! was killed does not leave them lost: the next one shows them again.
 
+use crate::settings::data_file;
 use std::path::{Path, PathBuf};
 
 pub struct Ledger(PathBuf);
 
 impl Ledger {
     pub fn for_user_data(user_data: &Path) -> Self {
-        let name: String = user_data
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-        Self(base.join("Mistilteinn").join(format!("hidden-{name}.json")))
+        Self(data_file("hidden", user_data))
     }
 
     /// The hidden windows, provided they belong to the Chrome running now.

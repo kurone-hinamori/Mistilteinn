@@ -12,7 +12,7 @@ v0.3.0 までの独自レンダリングエンジンは別リポジトリ `Brows
 - Chrome を埋め込まない (`SetParent` やオーナー設定、DLL 注入をしない)。外から位置を見て追従するだけ。
 - 隠したウィンドウを失わない。隠す前に `recovery.rs` の記録へ書き、終了時と次回起動時に必ず戻す。
 - 他プロセスのウィンドウ操作は非同期 (`ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`) で行い、Chrome の応答を待たない。
-- Chrome のデータは読むだけ。書き込まない。
+- Chrome のデータは読むだけ。書き込まない。アカウントの追加も、新しいフォルダ名 (`Mistilteinn N`) で Chrome を起動し、Chrome に作らせる。
 
 ## 構成 (`src/`)
 
@@ -22,6 +22,9 @@ v0.3.0 までの独自レンダリングエンジンは別リポジトリ `Brows
 - `bar.rs` — バーのウィンドウ、追従、切り替え
 - `paint.rs` — GDI+ による描画
 - `recovery.rs` — 隠したウィンドウの記録
+- `settings.rs` — 自分の設定 (アカウントの表示順)。`%LOCALAPPDATA%\Mistilteinn`
+- `settings_window.rs` — 設定画面
+- `update.rs` — GitHub Releases で最新版を確認 (転送は追わない。旧名が BrowserEngineTest へ転送されるため)
 
 ## コマンド
 

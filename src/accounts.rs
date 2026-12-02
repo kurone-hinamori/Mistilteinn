@@ -16,6 +16,10 @@ pub struct Account {
 }
 
 const FALLBACK_COLOR: u32 = 0x5f6368;
+/// Folders made from here have a name of their own. Chrome numbers "Profile N"
+/// by a count that it does not raise for folders named on its command line, so
+/// it would one day hand out a number of that kind again.
+const OWN_PREFIX: &str = "Mistilteinn ";
 
 pub fn load(user_data: &Path, custom_data: bool) -> Vec<Account> {
     std::fs::read_to_string(user_data.join("Local State"))
@@ -38,7 +42,10 @@ pub fn parse(local_state: &str, user_data: &Path, custom_data: bool) -> Vec<Acco
             // Stored as a signed 32-bit ARGB.
             color: info["default_avatar_fill_color"]
                 .as_i64()
-                .map_or(FALLBACK_COLOR, |c| c as u32 & 0xff_ffff),
+                .map(|c| c as u32 & 0xff_ffff)
+                // Dark themes give a colour that is lost against the bar.
+                .filter(|c| c.to_be_bytes().into_iter().any(|part| part >= 0x50))
+                .unwrap_or(FALLBACK_COLOR),
             picture: info["gaia_picture_file_name"]
                 .as_str()
                 .filter(|f| !f.is_empty())
@@ -47,16 +54,43 @@ pub fn parse(local_state: &str, user_data: &Path, custom_data: bool) -> Vec<Acco
             app_id: app_id(user_data, dir, custom_data),
         })
         .collect();
-    // "Default" first, then "Profile 2" before "Profile 10".
+    // "Default" first, then "Profile 2" before "Profile 10", then our own.
     accounts.sort_by_key(|a| {
         let number = a.dir.rsplit(' ').next().and_then(|n| n.parse::<u32>().ok());
         (
             a.dir != "Default",
+            a.dir.starts_with(OWN_PREFIX),
             number.unwrap_or(u32::MAX),
             a.dir.clone(),
         )
     });
     accounts
+}
+
+/// Put accounts in the chosen order; the rest follow as they were.
+pub fn arrange(accounts: &mut [Account], order: &[String]) {
+    accounts.sort_by_key(|a| order.iter().position(|d| *d == a.dir).unwrap_or(usize::MAX));
+}
+
+/// An account for Chrome to make when it is started with it. `used` are the
+/// folder names that are, or once were, taken.
+pub fn newcomer(
+    user_data: &Path,
+    custom_data: bool,
+    used: impl Iterator<Item = String>,
+) -> Account {
+    let last = used
+        .filter_map(|d| d.strip_prefix(OWN_PREFIX)?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let dir = format!("{OWN_PREFIX}{}", last + 1);
+    Account {
+        name: "新しいアカウント".into(),
+        color: FALLBACK_COLOR,
+        picture: None,
+        app_id: app_id(user_data, &dir, custom_data),
+        dir,
+    }
 }
 
 /// Chrome's own recipe: the bare "Chrome" for the default account, and
@@ -115,10 +149,41 @@ mod tests {
     }
 
     #[test]
+    fn the_chosen_order_wins_and_strangers_come_last() {
+        let mut a = parse(STATE, Path::new("x"), false);
+        arrange(
+            &mut a,
+            &["Profile 10".into(), "gone".into(), "Default".into()],
+        );
+        let dirs: Vec<_> = a.iter().map(|a| a.dir.as_str()).collect();
+        assert_eq!(dirs, ["Profile 10", "Default", "Profile 2"]);
+    }
+
+    #[test]
+    fn a_new_account_never_gets_a_used_folder() {
+        let new = |used: &[&str]| {
+            let used = used.iter().map(|s| s.to_string());
+            newcomer(Path::new(r"C:\x\User Data"), false, used)
+        };
+        assert_eq!(new(&["Default", "Profile 9"]).dir, "Mistilteinn 1");
+        let third = new(&["Mistilteinn 2", "Mistilteinn x"]);
+        assert_eq!(third.dir, "Mistilteinn 3");
+        assert_eq!(third.app_id, "Chrome.UserData.Mistilteinn3");
+    }
+
+    #[test]
     fn a_signed_colour_is_read_as_rgb() {
         let a = parse(STATE, Path::new("x"), false);
         assert_eq!(a[1].color, 0x00ff00);
         assert_eq!(a[2].color, FALLBACK_COLOR);
+    }
+
+    #[test]
+    fn a_colour_too_dark_to_see_is_replaced() {
+        let state =
+            r#"{"profile":{"info_cache":{"Default":{"default_avatar_fill_color":-14803426}}}}"#;
+        let a = parse(state, Path::new("x"), false);
+        assert_eq!(a[0].color, FALLBACK_COLOR);
     }
 
     #[test]

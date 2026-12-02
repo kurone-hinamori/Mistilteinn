@@ -55,24 +55,58 @@ pub fn looks_like_popup(window: RECT, main: RECT) -> bool {
     area(window) * 2 < area(main)
 }
 
-/// The button square for account `index`, relative to the bar.
-pub fn button_rect(index: usize, dpi: u32) -> RECT {
-    let left = scale((BAR_WIDTH - BUTTON) / 2, dpi);
-    let top = scale(FIRST_BUTTON + BUTTON_STEP * index as i32, dpi);
-    let size = scale(BUTTON, dpi);
-    RECT {
-        left,
-        top,
-        right: left + size,
-        bottom: top + size,
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Account(usize),
+    Add,
+    Settings,
 }
 
-pub fn button_at(x: i32, y: i32, count: usize, dpi: u32) -> Option<usize> {
-    (0..count).find(|&i| {
-        let r = button_rect(i, dpi);
-        x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    })
+/// The buttons of a bar: the accounts from the top with "add" after them, and
+/// the settings at the bottom.
+#[derive(Clone, Copy)]
+pub struct Buttons {
+    pub count: usize,
+    pub height: i32,
+    pub dpi: u32,
+}
+
+impl Buttons {
+    /// The button's square, relative to the bar.
+    pub fn rect(&self, button: Button) -> RECT {
+        let size = scale(BUTTON, self.dpi);
+        let nth = |i: usize| scale(FIRST_BUTTON + BUTTON_STEP * i as i32, self.dpi);
+        let left = scale((BAR_WIDTH - BUTTON) / 2, self.dpi);
+        let top = match button {
+            Button::Account(i) => nth(i),
+            Button::Add => nth(self.count),
+            Button::Settings => self.height - scale(FIRST_BUTTON, self.dpi) - size,
+        };
+        RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        }
+    }
+
+    /// Those there is room for. The settings keep their place when the bar is
+    /// too short for everything.
+    pub fn shown(self) -> impl Iterator<Item = Button> {
+        let limit = self.rect(Button::Settings).top;
+        (0..self.count)
+            .map(Button::Account)
+            .chain([Button::Add])
+            .filter(move |b| self.rect(*b).bottom <= limit)
+            .chain([Button::Settings])
+    }
+
+    pub fn at(self, x: i32, y: i32) -> Option<Button> {
+        self.shown().find(|b| {
+            let r = self.rect(*b);
+            x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        })
+    }
 }
 
 #[cfg(test)]
@@ -141,10 +175,28 @@ mod tests {
     #[test]
     fn clicks_find_their_button_at_any_scale() {
         for dpi in [96, 120, 144, 192] {
-            let r = button_rect(2, dpi);
-            assert_eq!(button_at(r.left, r.top, 4, dpi), Some(2));
-            assert_eq!(button_at(r.left, r.bottom, 4, dpi), None);
-            assert_eq!(button_at(r.left, r.top, 2, dpi), None);
+            let buttons = Buttons {
+                count: 4,
+                height: scale(600, dpi),
+                dpi,
+            };
+            for b in [Button::Account(2), Button::Add, Button::Settings] {
+                let r = buttons.rect(b);
+                assert_eq!(buttons.at(r.left, r.top), Some(b));
+                assert_eq!(buttons.at(r.left, r.bottom), None);
+            }
         }
+    }
+
+    #[test]
+    fn a_short_bar_keeps_its_settings_and_overlaps_nothing() {
+        let buttons = Buttons {
+            count: 4,
+            height: 250,
+            dpi: 96,
+        };
+        let shown: Vec<_> = buttons.shown().collect();
+        let first = (0..3).map(Button::Account);
+        assert_eq!(shown, first.chain([Button::Settings]).collect::<Vec<_>>());
     }
 }

@@ -6,9 +6,11 @@
 
 use crate::accounts::{self, Account};
 use crate::chrome::{self, Chrome};
-use crate::geometry::{self, BAR_WIDTH, scale};
+use crate::geometry::{self, BAR_WIDTH, Button, Buttons, scale};
 use crate::paint::{Painter, View};
 use crate::recovery::Ledger;
+use crate::settings::Settings;
+use crate::settings_window;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -38,6 +40,8 @@ const MENU_QUIT: usize = 2;
 const RETIRE_AFTER: Duration = Duration::from_millis(250);
 /// How long a click on an account waits for its Chrome to turn up.
 const LAUNCH_PATIENCE: Duration = Duration::from_secs(20);
+/// How long a new account may go unlisted; Chrome writes its list out late.
+const LISTING_PATIENCE: Duration = Duration::from_secs(60);
 
 // Read by the event hook, which cannot borrow the state.
 static BAR: AtomicIsize = AtomicIsize::new(0);
@@ -54,6 +58,11 @@ struct Bar {
     accounts: Vec<Account>,
     painter: Painter,
     ledger: Ledger,
+    settings: Settings,
+    /// An account being made, until Chrome gets round to listing it.
+    newcomer: Option<(Account, Instant)>,
+    /// How many tooltips there are, and the height and scale they are for.
+    tips: (usize, i32, u32),
     pid: Option<u32>,
     hook: Option<HWINEVENTHOOK>,
     /// Account folder by window; `None` for windows that are not a browser.
@@ -70,7 +79,7 @@ struct Bar {
     last_place: Option<(RECT, bool)>,
     /// The last room asked of Chrome and how often, so as not to fight it.
     asked: (RECT, u32),
-    hover: Option<usize>,
+    hover: Option<Button>,
     ticks: u32,
 }
 
@@ -142,6 +151,9 @@ pub fn run(chrome: Chrome) -> Result<()> {
             hwnd,
             tooltip,
             ledger: Ledger::for_user_data(&chrome.user_data),
+            settings: Settings::for_user_data(&chrome.user_data),
+            newcomer: None,
+            tips: (0, 0, 0),
             accounts: Vec::new(),
             chrome,
             painter: Painter::new(),
@@ -263,13 +275,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 with_bar(|b| b.set_hover(None));
             }
             WM_LBUTTONUP => {
-                with_bar(|b| match b.button_at(x, y) {
-                    Some(i) => b.choose(i),
-                    None => b.raise(),
-                });
+                let settings = with_bar(|b| b.click(x, y)).flatten();
+                if let Some((accounts, over)) = settings {
+                    settings_window::open(accounts, over);
+                }
             }
             WM_RBUTTONUP => show_menu(hwnd),
             WM_CLOSE => {
+                settings_window::close();
                 with_bar(Bar::bring_everything_back);
                 let _ = DestroyWindow(hwnd);
             }
@@ -282,6 +295,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     LRESULT(0)
+}
+
+/// Show the accounts in this order from now on. False if it was not saved.
+pub fn reorder(order: Vec<String>) -> bool {
+    with_bar(|b| b.reorder(order)).unwrap_or(false)
 }
 
 unsafe fn show_menu(hwnd: HWND) {
@@ -313,15 +331,41 @@ impl Bar {
         unsafe { GetDpiForWindow(self.hwnd) }.max(96)
     }
 
-    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
-        geometry::button_at(x, y, self.accounts.len(), self.dpi())
+    fn buttons(&self) -> Buttons {
+        let mut r = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
+        Buttons {
+            count: self.accounts.len(),
+            height: r.bottom,
+            dpi: self.dpi(),
+        }
+    }
+
+    fn button_at(&self, x: i32, y: i32) -> Option<Button> {
+        self.buttons().at(x, y)
+    }
+
+    /// Returns what the settings window needs, if that is to be opened: not
+    /// here, as it calls back in.
+    fn click(&mut self, x: i32, y: i32) -> Option<(Vec<Account>, RECT)> {
+        match self.button_at(x, y) {
+            Some(Button::Account(i)) => self.choose(i),
+            Some(Button::Add) => self.add_account(),
+            Some(Button::Settings) => {
+                let over = self.docked.and_then(Place::of).map(|p| p.frame);
+                let over = over.unwrap_or_else(primary_work_area);
+                return Some((self.accounts.clone(), over));
+            }
+            None => self.raise(),
+        }
+        None
     }
 
     fn redraw(&self) {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
 
-    fn set_hover(&mut self, hover: Option<usize>) {
+    fn set_hover(&mut self, hover: Option<Button>) {
         if self.hover != hover {
             self.hover = hover;
             self.redraw();
@@ -339,35 +383,91 @@ impl Bar {
                 .position(|a| Some(&a.dir) == active.as_ref()),
             accounts: &self.accounts,
             hover: self.hover,
-            size: (r.right, r.bottom),
-            dpi: self.dpi(),
+            width: r.right,
+            buttons: self.buttons(),
         };
         self.painter.draw(hdc, &view);
     }
 
-    fn reload_accounts(&mut self) {
-        let found = accounts::load(&self.chrome.user_data, self.chrome.custom_data);
-        // Chrome rewrites the file while running; a bad read is not news.
+    /// Chrome's accounts in the chosen order, with the one being made.
+    /// `None` when the list could not be read: Chrome rewrites it while
+    /// running, and a bad read is not news.
+    fn known_accounts(&mut self) -> Option<Vec<Account>> {
+        let mut found = accounts::load(&self.chrome.user_data, self.chrome.custom_data);
         if found.is_empty() {
-            return;
+            return None;
         }
-        self.painter.forget_pictures();
-        if found != self.accounts {
-            self.set_tooltips(&found);
-            self.accounts = found;
+        if let Some((new, since)) = &self.newcomer {
+            let open = self.owners.values().flatten().any(|d| *d == new.dir);
+            let given_up = since.elapsed() > LISTING_PATIENCE && !open;
+            if given_up || found.iter().any(|a| a.dir == new.dir) {
+                self.newcomer = None;
+            } else {
+                found.push(new.clone());
+            }
+        }
+        accounts::arrange(&mut found, &self.settings.order);
+        Some(found)
+    }
+
+    fn reload_accounts(&mut self) {
+        if let Some(found) = self.known_accounts() {
+            self.painter.forget_pictures();
+            self.set_accounts(found);
+        }
+    }
+
+    fn set_accounts(&mut self, accounts: Vec<Account>) {
+        if accounts != self.accounts {
+            self.accounts = accounts;
             self.owners.clear();
+            self.set_tooltips();
+            settings_window::refresh(&self.accounts);
         }
         self.redraw();
     }
 
-    fn set_tooltips(&self, accounts: &[Account]) {
-        let dpi = self.dpi();
-        let tool = |id: usize, text: PWSTR| TTTOOLINFOW {
+    fn reorder(&mut self, order: Vec<String>) -> bool {
+        self.settings.order = order;
+        let mut accounts = self.accounts.clone();
+        accounts::arrange(&mut accounts, &self.settings.order);
+        self.set_accounts(accounts);
+        self.settings.save().is_ok()
+    }
+
+    /// Have Chrome make an account, by starting it with a folder that is not
+    /// there yet. Signing in is up to the window that opens.
+    fn add_account(&mut self) {
+        // A second click means the one still being made.
+        if let Some((new, _)) = &self.newcomer
+            && let Some(i) = self.accounts.iter().position(|a| a.dir == new.dir)
+        {
+            return self.choose(i);
+        }
+        let folders = std::fs::read_dir(&self.chrome.user_data)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()));
+        let used = folders.chain(self.settings.order.iter().cloned());
+        let new = accounts::newcomer(&self.chrome.user_data, self.chrome.custom_data, used);
+        if self.launch(new.dir.clone()) {
+            let mut accounts = self.accounts.clone();
+            accounts.push(new.clone());
+            self.newcomer = Some((new, Instant::now()));
+            self.set_accounts(accounts);
+        }
+    }
+
+    fn set_tooltips(&mut self) {
+        let buttons = self.buttons();
+        let now = (buttons.shown().count(), buttons.height, buttons.dpi);
+        let before = std::mem::replace(&mut self.tips, now).0;
+        let tool = |id: usize, rect: RECT, text: PWSTR| TTTOOLINFOW {
             cbSize: size_of::<TTTOOLINFOW>() as u32,
             uFlags: TTF_SUBCLASS,
             hwnd: self.hwnd,
             uId: id,
-            rect: geometry::button_rect(id, dpi),
+            rect,
             lpszText: text,
             ..Default::default()
         };
@@ -379,12 +479,17 @@ impl Bar {
                 Some(LPARAM(info as *const _ as isize)),
             );
         };
-        for i in 0..self.accounts.len() {
-            send(TTM_DELTOOLW, &tool(i, PWSTR::null()));
+        for i in 0..before {
+            send(TTM_DELTOOLW, &tool(i, RECT::default(), PWSTR::null()));
         }
-        for (i, account) in accounts.iter().enumerate() {
-            let name = HSTRING::from(&account.name);
-            send(TTM_ADDTOOLW, &tool(i, PWSTR(name.as_ptr() as *mut _)));
+        for (i, button) in buttons.shown().enumerate() {
+            let name = HSTRING::from(match button {
+                Button::Account(n) => self.accounts[n].name.as_str(),
+                Button::Add => "アカウントを追加",
+                Button::Settings => "設定",
+            });
+            let text = PWSTR(name.as_ptr() as *mut _);
+            send(TTM_ADDTOOLW, &tool(i, buttons.rect(button), text));
         }
     }
 
@@ -420,11 +525,12 @@ impl Bar {
 
     fn tick(&mut self) {
         self.ticks += 1;
-        if self.ticks.is_multiple_of(20) {
-            let found = accounts::load(&self.chrome.user_data, self.chrome.custom_data);
-            if !found.is_empty() && found != self.accounts {
-                self.reload_accounts();
-            }
+        if self.ticks.is_multiple_of(20)
+            && let Some(found) = self.known_accounts()
+            && found != self.accounts
+        {
+            self.painter.forget_pictures();
+            self.set_accounts(found);
         }
         self.rescan();
     }
@@ -595,23 +701,22 @@ impl Bar {
         if (now.right - now.left, now.bottom - now.top) != (r.right - r.left, r.bottom - r.top) {
             self.redraw();
         }
+        let buttons = self.buttons();
+        if (self.tips.1, self.tips.2) != (buttons.height, buttons.dpi) {
+            self.set_tooltips();
+        }
     }
 
     /// With no Chrome to lean on, stand at the left of the screen.
-    fn stand_alone(&self) {
-        let mut work = RECT::default();
+    fn stand_alone(&mut self) {
+        let work = primary_work_area();
         unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
             let width = scale(BAR_WIDTH, self.dpi());
             let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
             let height = work.bottom - work.top;
             let _ = SetWindowPos(self.hwnd, None, work.left, work.top, width, height, flags);
         }
+        self.set_tooltips();
     }
 
     fn raise(&mut self) {
@@ -647,14 +752,26 @@ impl Bar {
         });
         match last_used.or(largest) {
             Some(hwnd) => self.switch_to(hwnd),
-            None => self.launch(dir),
+            None => {
+                self.launch(dir);
+            }
         }
     }
 
-    fn launch(&mut self, dir: String) {
+    fn launch(&mut self, dir: String) -> bool {
+        // Already on its way: asking again would open a second window.
+        if self.awaited.as_ref().is_some_and(|(d, _)| *d == dir) {
+            return true;
+        }
         match self.chrome.launch(&dir) {
-            Ok(()) => self.awaited = Some((dir, Instant::now())),
-            Err(e) => eprintln!("could not start Chrome: {e}"),
+            Ok(()) => {
+                self.awaited = Some((dir, Instant::now()));
+                true
+            }
+            Err(e) => {
+                eprintln!("could not start Chrome: {e}");
+                false
+            }
         }
     }
 
@@ -789,6 +906,19 @@ impl Place {
             })
         }
     }
+}
+
+fn primary_work_area() -> RECT {
+    let mut work = RECT::default();
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    work
 }
 
 /// Whether the user has hold of the window right now.

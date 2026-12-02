@@ -4,3 +4,6 @@ pub mod chrome;
 pub mod geometry;
 pub mod paint;
 pub mod recovery;
+pub mod settings;
+pub mod settings_window;
+pub mod update;
