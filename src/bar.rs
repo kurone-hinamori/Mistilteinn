@@ -11,6 +11,7 @@ use crate::paint::{Painter, View};
 use crate::recovery::Ledger;
 use crate::settings::Settings;
 use crate::settings_window;
+use crate::update;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -94,15 +95,19 @@ pub fn complain(text: &str) {
     }
 }
 
-pub fn run(chrome: Chrome) -> Result<()> {
+/// One bar per data folder: two would fight over the same windows.
+pub fn is_running(chrome: &Chrome) -> bool {
+    let title = HSTRING::from(chrome.user_data.as_os_str());
+    unsafe { FindWindowW(CLASS, &title) }.is_ok()
+}
+
+/// `resume` is for taking over from a bar that left to be updated: what it had
+/// hidden stays hidden.
+pub fn run(chrome: Chrome, resume: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        // One bar per data folder: two would fight over the same windows.
         let title = HSTRING::from(chrome.user_data.as_os_str());
-        if FindWindowW(CLASS, &title).is_ok() {
-            return Ok(());
-        }
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -171,7 +176,7 @@ pub fn run(chrome: Chrome) -> Result<()> {
         };
         bar.reload_accounts();
         bar.rescan();
-        bar.show_lost_windows();
+        bar.recover_windows(resume);
         if bar.docked.is_none() {
             bar.stand_alone();
             if let Some(first) = bar.accounts.first().map(|a| a.dir.clone()) {
@@ -300,6 +305,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 /// Show the accounts in this order from now on. False if it was not saved.
 pub fn reorder(order: Vec<String>) -> bool {
     with_bar(|b| b.reorder(order)).unwrap_or(false)
+}
+
+/// Leave for the waiting version to be installed. The hidden windows stay so,
+/// noted down for the next bar.
+pub fn update_now() {
+    let leaving = with_bar(|b| {
+        let resume = b.note_hidden();
+        let started = update::install(b.chrome.own_folder(), resume);
+        if started && !resume {
+            b.bring_everything_back();
+        }
+        started.then_some(b.hwnd)
+    });
+    match leaving.flatten() {
+        Some(hwnd) => {
+            settings_window::close();
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        None => complain("更新を始められませんでした。"),
+    }
 }
 
 unsafe fn show_menu(hwnd: HWND) {
@@ -823,13 +848,19 @@ impl Bar {
         self.ledger.write(self.pid.unwrap_or(0), &windows).is_ok()
     }
 
-    /// Show what an earlier bar hid and did not live to bring back.
-    fn show_lost_windows(&mut self) {
+    /// Show what an earlier bar hid and did not live to bring back, or keep it
+    /// hidden if that bar only made way for this one.
+    fn recover_windows(&mut self, resume: bool) {
         let Some(pid) = self.pid else { return };
         let frames = self.chrome.frames();
         for lost in self.ledger.read(pid) {
             if let Some(&hwnd) = frames.iter().find(|f| f.0 as isize == lost) {
-                let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+                // Not unless another window is there to switch from.
+                if resume && self.docked.is_some() {
+                    self.hidden.push(hwnd);
+                } else {
+                    let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+                }
             }
         }
         self.note_hidden();

@@ -1,7 +1,7 @@
 //! Everything that has to be known about Chrome from the outside: where its
 //! accounts are listed, which process owns them, and whose window is whose.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Storage::EnhancedStorage::{
@@ -43,6 +43,11 @@ impl Chrome {
             user_data,
             custom_data,
         })
+    }
+
+    /// The data folder, when it is not the usual one.
+    pub fn own_folder(&self) -> Option<&Path> {
+        self.custom_data.then_some(self.user_data.as_path())
     }
 
     /// The browser process serving this data folder. Chrome keeps a hidden

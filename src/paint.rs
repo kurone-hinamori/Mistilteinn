@@ -159,6 +159,10 @@ impl Painter {
                     "ダウンロードページ",
                     format!("新しいバージョン {v} があります。"),
                 ),
+                Status::Answered(Outcome::Ready(v)) => (
+                    "今すぐ更新",
+                    format!("バージョン {v} の準備ができました。次の起動時に入ります。"),
+                ),
                 Status::Answered(other) => {
                     let note = match other {
                         Outcome::Latest => "お使いのものが最新版です。",

@@ -22,7 +22,8 @@ use windows::core::{BOOL, PCWSTR, w};
 const CLASS: PCWSTR = w!("MistilteinnSettings");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0);
 const WM_CHECKED: u32 = WM_APP + 1;
-const ICON: &[u8] = include_bytes!("../assets/icon.ico");
+/// The number the build script gives the icon.
+const ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 
 /// Left by the thread that asked, for the window to pick up.
 static ANSWER: Mutex<Option<Outcome>> = Mutex::new(None);
@@ -146,8 +147,8 @@ pub fn open(accounts: Vec<Account>, over: RECT) {
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: icon(GetSystemMetrics(SM_CXICON)),
-            hIconSm: icon(GetSystemMetrics(SM_CXSMICON)),
+            hIcon: icon(instance, SM_CXICON),
+            hIconSm: icon(instance, SM_CXSMICON),
             ..Default::default()
         });
         // Made where it will be, so that it has that screen's scale.
@@ -181,7 +182,10 @@ pub fn open(accounts: Vec<Account>, over: RECT) {
             hover: None,
             pressed: None,
             dragged: None,
-            status: Status::Unasked,
+            status: match update::ready() {
+                Some(version) => Status::Answered(Outcome::Ready(version)),
+                None => Status::Unasked,
+            },
         };
         let (w, h) = dialog.outer_size();
         DIALOG.with(|d| *d.borrow_mut() = Some(dialog));
@@ -309,6 +313,7 @@ fn keep_order() {
 fn ask_or_open(hwnd: HWND) {
     match with_dialog(|d| d.status.clone()) {
         None | Some(Status::Asking) => {}
+        Some(Status::Answered(Outcome::Ready(_))) => bar::update_now(),
         Some(Status::Answered(Outcome::Newer(_))) => unsafe {
             let none = PCWSTR::null();
             ShellExecuteW(
@@ -421,27 +426,13 @@ impl Dialog {
     }
 }
 
-/// The picture in the icon file that is nearest to `size` without being
-/// smaller, or failing that the largest.
-fn icon(size: i32) -> HICON {
-    let number = |at: usize, n: usize| {
-        let bytes = ICON.get(at..at + n).unwrap_or_default();
-        bytes.iter().rev().fold(0, |v, &b| (v << 8) | b as usize)
-    };
-    let width = |entry: usize| match number(entry, 1) {
-        0 => 256,
-        w => w as i32,
-    };
-    (0..number(4, 2))
-        .map(|i| 6 + 16 * i)
-        .min_by_key(|&e| (width(e) < size, (width(e) - size).abs()))
-        .and_then(|e| {
-            let (length, start) = (number(e + 8, 4), number(e + 12, 4));
-            let bits = ICON.get(start..start + length)?;
-            unsafe { CreateIconFromResourceEx(bits, true, 0x30000, size, size, LR_DEFAULTCOLOR) }
-                .ok()
-        })
-        .unwrap_or_default()
+fn icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(Some(instance), ICON, IMAGE_ICON, size, size, LR_SHARED)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -473,11 +464,5 @@ mod tests {
         assert_eq!(layout.nearest_row(5000), 2);
         let middle = layout.rect(Target::Row(1));
         assert_eq!(layout.nearest_row(middle.top + 10), 1);
-    }
-
-    #[test]
-    fn the_icon_file_has_an_icon() {
-        assert!(!icon(16).is_invalid());
-        assert!(!icon(40).is_invalid());
     }
 }
