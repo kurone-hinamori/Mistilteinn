@@ -575,11 +575,13 @@ impl Bar {
                 _ => {
                     // Windows will not let a background program put its window
                     // over the one in use, except by way of topmost and back.
-                    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+                    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
                     let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                     HWND_NOTOPMOST
                 }
             };
+            // The bar alone: taking its topmost tooltip along, Windows reports
+            // success and leaves the bar behind whatever is under Chrome.
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(after),
@@ -587,7 +589,7 @@ impl Bar {
                 r.top,
                 r.right - r.left,
                 r.bottom - r.top,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS | SWP_NOOWNERZORDER,
             );
         }
         if (now.right - now.left, now.bottom - now.top) != (r.right - r.left, r.bottom - r.top) {
