@@ -41,8 +41,11 @@ const MENU_QUIT: usize = 2;
 const RETIRE_AFTER: Duration = Duration::from_millis(250);
 /// How long a click on an account waits for its Chrome to turn up.
 const LAUNCH_PATIENCE: Duration = Duration::from_secs(20);
-/// How long a new account may go unlisted; Chrome writes its list out late.
-const LISTING_PATIENCE: Duration = Duration::from_secs(60);
+/// How long after "add" a window of an account not seen before is taken to be
+/// the one added. Chrome lists a new account a few seconds after its window.
+const ADDING_PATIENCE: Duration = Duration::from_secs(10 * 60);
+/// How often the list of accounts is read again while waiting for one.
+const RELOAD_EVERY: Duration = Duration::from_secs(1);
 
 // Read by the event hook, which cannot borrow the state.
 static BAR: AtomicIsize = AtomicIsize::new(0);
@@ -60,8 +63,10 @@ struct Bar {
     painter: Painter,
     ledger: Ledger,
     settings: Settings,
-    /// An account being made, until Chrome gets round to listing it.
-    newcomer: Option<(Account, Instant)>,
+    /// Since when an account is being added, and the accounts there were.
+    adding: Option<(Instant, Vec<String>)>,
+    /// A browser window of no known account has turned up while adding.
+    stranger_since: Option<Instant>,
     /// How many tooltips there are, and the height and scale they are for.
     tips: (usize, i32, u32),
     pid: Option<u32>,
@@ -157,7 +162,8 @@ pub fn run(chrome: Chrome, resume: bool) -> Result<()> {
             tooltip,
             ledger: Ledger::for_user_data(&chrome.user_data),
             settings: Settings::for_user_data(&chrome.user_data),
-            newcomer: None,
+            adding: None,
+            stranger_since: None,
             tips: (0, 0, 0),
             accounts: Vec::new(),
             chrome,
@@ -302,6 +308,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
+/// Open Chrome's own window for the accounts, where they are deleted.
+pub fn manage_accounts() {
+    with_bar(|b| {
+        if let Err(e) = b.chrome.open_profile_picker() {
+            eprintln!("could not start Chrome: {e}");
+        }
+    });
+}
+
 /// Show the accounts in this order from now on. False if it was not saved.
 pub fn reorder(order: Vec<String>) -> bool {
     with_bar(|b| b.reorder(order)).unwrap_or(false)
@@ -414,22 +429,13 @@ impl Bar {
         self.painter.draw(hdc, &view);
     }
 
-    /// Chrome's accounts in the chosen order, with the one being made.
+    /// Chrome's accounts in the chosen order.
     /// `None` when the list could not be read: Chrome rewrites it while
     /// running, and a bad read is not news.
     fn known_accounts(&mut self) -> Option<Vec<Account>> {
         let mut found = accounts::load(&self.chrome.user_data, self.chrome.custom_data);
         if found.is_empty() {
             return None;
-        }
-        if let Some((new, since)) = &self.newcomer {
-            let open = self.owners.values().flatten().any(|d| *d == new.dir);
-            let given_up = since.elapsed() > LISTING_PATIENCE && !open;
-            if given_up || found.iter().any(|a| a.dir == new.dir) {
-                self.newcomer = None;
-            } else {
-                found.push(new.clone());
-            }
         }
         accounts::arrange(&mut found, &self.settings.order);
         Some(found)
@@ -460,26 +466,15 @@ impl Bar {
         self.settings.save().is_ok()
     }
 
-    /// Have Chrome make an account, by starting it with a folder that is not
-    /// there yet. Signing in is up to the window that opens.
+    /// Adding is done in Chrome's own window, where the account is signed in
+    /// to and named. Its first browser window then takes the docked one's place.
     fn add_account(&mut self) {
-        // A second click means the one still being made.
-        if let Some((new, _)) = &self.newcomer
-            && let Some(i) = self.accounts.iter().position(|a| a.dir == new.dir)
-        {
-            return self.choose(i);
-        }
-        let folders = std::fs::read_dir(&self.chrome.user_data)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()));
-        let used = folders.chain(self.settings.order.iter().cloned());
-        let new = accounts::newcomer(&self.chrome.user_data, self.chrome.custom_data, used);
-        if self.launch(new.dir.clone()) {
-            let mut accounts = self.accounts.clone();
-            accounts.push(new.clone());
-            self.newcomer = Some((new, Instant::now()));
-            self.set_accounts(accounts);
+        match self.chrome.open_profile_picker() {
+            Ok(()) => {
+                let before = self.accounts.iter().map(|a| a.dir.clone()).collect();
+                self.adding = Some((Instant::now(), before));
+            }
+            Err(e) => eprintln!("could not start Chrome: {e}"),
         }
     }
 
@@ -530,6 +525,12 @@ impl Bar {
             .iter()
             .find(|a| a.app_id == id)
             .map(|a| a.dir.clone());
+        // While adding, a stranger may be the new account, not yet listed.
+        // (Chrome's own account window is one too, and stays one.)
+        if dir.is_none() && self.adding.is_some() {
+            self.stranger_since.get_or_insert_with(Instant::now);
+            return None;
+        }
         self.owners.insert(hwnd.0 as isize, dir.clone());
         dir
     }
@@ -591,6 +592,22 @@ impl Bar {
         self.watch_process();
         let browsers = self.browsers();
         self.hidden.retain(|h| browsers.iter().any(|(b, _)| b == h));
+
+        if let Some((since, before)) = &self.adding {
+            let new = browsers.iter().find(|(_, d)| !before.contains(d));
+            if let Some(&(hwnd, _)) = new {
+                self.adding = None;
+                self.switch_to(hwnd);
+            } else if since.elapsed() > ADDING_PATIENCE {
+                self.adding = None;
+            } else if self
+                .stranger_since
+                .is_some_and(|s| s.elapsed() > RELOAD_EVERY)
+            {
+                self.stranger_since = None;
+                self.reload_accounts();
+            }
+        }
 
         if let Some((dir, since)) = self.awaited.clone() {
             let arrived = browsers.iter().find(|(_, d)| *d == dir);

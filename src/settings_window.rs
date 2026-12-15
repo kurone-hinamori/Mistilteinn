@@ -37,6 +37,7 @@ pub enum Target {
     Row(usize),
     Up(usize),
     Down(usize),
+    Manage,
     Update,
 }
 
@@ -68,8 +69,13 @@ impl Layout {
         Self::FIRST_ROW + Self::ROW * self.count as i32
     }
 
+    /// Where the version begins, below the button for Chrome's account window.
+    pub fn version_top(&self) -> i32 {
+        self.below_rows() + 70
+    }
+
     pub fn size(&self) -> (i32, i32) {
-        let r = self.area(0, 0, Self::WIDTH, self.below_rows() + 132);
+        let r = self.area(0, 0, Self::WIDTH, self.version_top() + 132);
         (r.right, r.bottom)
     }
 
@@ -80,7 +86,8 @@ impl Layout {
             Target::Row(i) => self.area(left, row(i) + 2, right - left, Self::ROW - 4),
             Target::Up(i) => self.area(right - 74, row(i) + 8, 32, 32),
             Target::Down(i) => self.area(right - 40, row(i) + 8, 32, 32),
-            Target::Update => self.area(right - 150, self.below_rows() + 48, 150, 34),
+            Target::Manage => self.area(left, self.below_rows() + 8, 210, 34),
+            Target::Update => self.area(right - 150, self.version_top() + 48, 150, 34),
         }
     }
 
@@ -88,7 +95,7 @@ impl Layout {
         // The arrows lie on top of their row.
         (0..self.count)
             .flat_map(|i| [Target::Up(i), Target::Down(i), Target::Row(i)])
-            .chain([Target::Update])
+            .chain([Target::Manage, Target::Update])
             .find(|t| {
                 let r = self.rect(*t);
                 x >= r.left && x < r.right && y >= r.top && y < r.bottom
@@ -253,6 +260,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 match clicked {
                     Some(Target::Up(i)) if i > 0 => move_account(i, i - 1),
                     Some(Target::Down(i)) => move_account(i, i + 1),
+                    Some(Target::Manage) => bar::manage_accounts(),
                     Some(Target::Update) => ask_or_open(hwnd),
                     _ => {}
                 }
@@ -447,6 +455,7 @@ mod tests {
                 Target::Up(0),
                 Target::Down(2),
                 Target::Row(1),
+                Target::Manage,
                 Target::Update,
             ] {
                 let r = layout.rect(t);

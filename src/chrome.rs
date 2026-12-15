@@ -72,6 +72,17 @@ impl Chrome {
             .collect()
     }
 
+    /// Chrome's own window for adding, choosing and deleting accounts. Only
+    /// shown when there are two accounts or more; Chrome opens an empty
+    /// window otherwise.
+    pub fn open_profile_picker(&self) -> std::io::Result<()> {
+        let mut cmd = std::process::Command::new(&self.exe);
+        if self.custom_data {
+            cmd.arg(format!("--user-data-dir={}", self.user_data.display()));
+        }
+        cmd.arg("chrome://profile-picker").spawn().map(|_| ())
+    }
+
     pub fn launch(&self, profile_dir: &str) -> std::io::Result<()> {
         let mut cmd = std::process::Command::new(&self.exe);
         if self.custom_data {

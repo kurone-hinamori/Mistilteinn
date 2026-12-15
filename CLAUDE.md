@@ -12,7 +12,7 @@ v0.3.0 までの独自レンダリングエンジンは別リポジトリ `Brows
 - Chrome を埋め込まない (`SetParent` やオーナー設定、DLL 注入をしない)。外から位置を見て追従するだけ。
 - 隠したウィンドウを失わない。隠す前に `recovery.rs` の記録へ書き、終了時と次回起動時に必ず戻す。
 - 他プロセスのウィンドウ操作は非同期 (`ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`) で行い、Chrome の応答を待たない。
-- Chrome のデータは読むだけ。書き込まない。アカウントの追加も、新しいフォルダ名 (`Mistilteinn N`) で Chrome を起動し、Chrome に作らせる。
+- Chrome のデータは読むだけ。書き込まない。アカウントの追加と削除は、外から開ける Chrome 自身のアカウント画面 (`chrome://profile-picker`) で行う。
 
 ## 構成 (`src/`)
 

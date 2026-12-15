@@ -145,7 +145,24 @@ impl Painter {
                 }
             }
 
+            let manage = l.rect(Target::Manage);
+            let hover = view.hover == Some(Target::Manage);
+            fill_rounded(g, if hover { HOVER } else { LINE }, manage, px(8));
+            let label = "Chrome でアカウントを管理";
+            write(g, label, PLAIN, px(13), TEXT, manage, centre);
             let y = l.below_rows();
+            let how = "削除は、開いた画面で各アカウントの ⋮ から行えます。";
+            write(
+                g,
+                how,
+                PLAIN,
+                px(11),
+                QUIET,
+                l.area(20, y + 46, 360, 20),
+                left,
+            );
+
+            let y = l.version_top();
             fill_rounded(g, LINE, l.area(20, y + 16, 360, 2), px(1));
             let title = l.area(20, y + 40, 200, 24);
             write(g, "バージョン", BOLD, px(15), TEXT, title, left);
